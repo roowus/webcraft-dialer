@@ -1,0 +1,23 @@
+# One-service deploy recipe for the egress dialer on Render's free plan.
+# From an account that owns the service: `render blueprint launch` in this
+# directory, or create a Render "Web Service" from this repo with the same
+# fields by hand (free plan, no card needed at signup).
+#
+# Free-plan tradeoff: the service sleeps after 15 minutes with no inbound
+# traffic and wakes on the next join in about a minute (render.com/docs/free).
+# A keep-alive ping to /healthz every 10 minutes would hold it awake; that is
+# the owner's call.
+services:
+  - type: web
+    name: webcraft-egress-dialer
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node src/dialer-main.js
+    envVars:
+      - key: ALLOWED_ORIGINS
+        # The bridge Worker presents this Origin on its second-hop dials; the
+        # page's origin covers a future page-straight route (?wsproxy=).
+        value: https://webcraft-bridge.rewis.workers.dev,https://webcraft.roow.us
+      - key: TRUST_PROXY
+        value: "1" # behind Render's TLS terminator, which sets X-Forwarded-For

@@ -1,0 +1,18 @@
+{
+  "name": "webcraft-egress-dialer",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Second-hop WSS-to-TCP dialer for Cloudflare-fronted Minecraft servers (and, while the bridge Worker's outbound TCP is dead, for all of them)",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "dialer": "node src/dialer-main.js",
+    "start": "node src/dialer-main.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
