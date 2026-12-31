@@ -414,12 +414,16 @@ export function createDialer(opts) {
       let first = null;
       const brief = (e) => String(e?.code ?? e?.message ?? e).slice(0, 60);
       const mark = (side, detail) => { if (!first) first = { side, detail }; };
+      // How long the books stay open for the ws close event after a stream
+      // already ended: through a reverse proxy the close frame can land a
+      // moment after the duplex EOFs, and the code is the evidence.
+      const CLOSE_EVIDENCE_GRACE_MS = 1_000;
       const done = () => {
         if (finished) return;
         // A caller with no first end yet (a pipeline completing before the
-        // socket events run) waits a tick: the ws close event, which names
-        // the code, is in the same turn.
-        if (!first) return void setTimeout(() => { mark('page', { why: 'ws-closed' }); done(); }, 50);
+        // socket events run) waits the grace: the ws close event, which
+        // names the code, is on its way.
+        if (!first) return void setTimeout(() => { mark('page', { why: 'ws-closed' }); done(); }, CLOSE_EVIDENCE_GRACE_MS);
         finished = true;
         clearTimeout(connectTimer);
         clearInterval(idle);
@@ -462,16 +466,12 @@ export function createDialer(opts) {
         tcp.on('data', (c) => { bytesDown += c.length; lastActive = Date.now(); });
         // A pipeline's completion is not evidence of which side died: when
         // one stream dies, node tears the other down with the same error,
-        // so a pipeline error can point either way. The raw socket events
-        // (tcp end/error, ws close/error) are the naming evidence; a
-        // pipeline callback only closes the books, and `done` defers when
-        // nothing named a side yet. A clean EOF on the upstream pipeline is
-        // the one pipeline fact that names a side (tcp ended, no error).
+        // and a pipeline finishes when EITHER of its ends does. The raw
+        // socket events (tcp end/error, ws close/error) are the only
+        // naming evidence; a pipeline callback just closes the books, and
+        // `done` defers when nothing named a side yet.
         pipeline(wsStream, tcp, () => done());
-        pipeline(tcp, wsStream, (e) => {
-          if (!e) mark('upstream', { why: 'tcp-closed' });
-          done();
-        });
+        pipeline(tcp, wsStream, () => done());
       });
       // The upstream died with an error (a reset, a timeout): name it here,
       // before any pipeline teardown can make it look like a page close.
