@@ -395,28 +395,59 @@ export function createDialer(opts) {
 
       const tcp = new net.Socket();
       tcp.setNoDelay(true);
+      // Keep the upstream alive through quiet stretches: a NAT or state
+      // firewall between here and the server must not reap an idle dial, and
+      // a dead peer is learned about in 15 s instead of never.
+      tcp.setKeepAlive(true, 15_000);
       const connectTimer = setTimeout(() => tcp.destroy(new Error('connect timeout')), cfg.connectTimeoutMs);
 
       let finished = false;
-      const done = (why) => {
+      // The FIRST terminal signal names the side that died, and the close
+      // record reports it: the page leg (a close event or error on the ws),
+      // the upstream (an error, or a clean FIN on the tcp socket), or the
+      // dialer itself (idle). This has to be an order-of-events record, not
+      // a read of which callback won a race: when the upstream dies, node's
+      // pipeline teardown destroys the page leg's stream too, so the ws
+      // close event (1006) can fire before a pipeline callback does, and a
+      // naive read would blame a page that never closed. `mark` takes the
+      // first side only; later signals, whatever they are, cannot rename it.
+      let first = null;
+      const brief = (e) => String(e?.code ?? e?.message ?? e).slice(0, 60);
+      const mark = (side, detail) => { if (!first) first = { side, detail }; };
+      const done = () => {
         if (finished) return;
         finished = true;
         clearTimeout(connectTimer);
         clearInterval(idle);
         release();
         tcp.destroy();
+        const side = first?.side;
         if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
-          ws.close(why === 'tcp-error' ? 1011 : 1000);
+          ws.close(side === 'upstream' ? 1011 : 1000);
           setTimeout(() => ws.terminate(), 3_000).unref();
         } else {
           wsStream.destroy();
         }
+        // The page leg's own testimony when it gave it: the close code and
+        // reason (1000/1001 is a close something on the page asked for,
+        // 1005/1006 is the socket dropping with no frame: browser, reverse
+        // proxy or network), or the ws error (a frame over maxPayload says
+        // 1009). How long the session sat without data when it ended tells
+        // an idle-stretch kill from one mid-stream.
+        const detail = first?.detail ?? {};
         // No payloads in the logs: event kind, reason, byte counts, ms.
-        cfg.log({ evt: 'close', why, up: bytesUp, down: bytesDown, ms: Math.round(performance.now() - t0) });
+        cfg.log({
+          evt: 'close', why: detail.why, up: bytesUp, down: bytesDown, ms: Math.round(performance.now() - t0),
+          idleAgoMs: Math.max(0, Date.now() - lastActive),
+          ...detail.rec,
+        });
       };
 
       const idle = setInterval(() => {
-        if (Date.now() - lastActive > cfg.idleMs) done('idle');
+        if (Date.now() - lastActive > cfg.idleMs) {
+          mark('idle', { why: 'idle' });
+          done();
+        }
       }, 5_000);
       idle.unref();
 
@@ -425,15 +456,55 @@ export function createDialer(opts) {
         clearTimeout(connectTimer);
         wsStream.on('data', (c) => { bytesUp += c.length; lastActive = Date.now(); });
         tcp.on('data', (c) => { bytesDown += c.length; lastActive = Date.now(); });
-        pipeline(wsStream, tcp, () => done('ws-closed'));
-        pipeline(tcp, wsStream, () => done('tcp-closed'));
+        // The pipelines' errors only add detail to a side `mark` already
+        // named (the socket events below fire first); none may rename the
+        // first side.
+        pipeline(wsStream, tcp, (e) => {
+          if (e) mark('upstream', { why: 'upstream-error', rec: { pipe: brief(e) } });
+          else mark('page', { why: 'ws-closed' });
+          done();
+        });
+        pipeline(tcp, wsStream, (e) => {
+          if (e) mark('upstream', { why: 'upstream-error', rec: { pipe: brief(e) } });
+          else mark('upstream', { why: 'tcp-closed' });
+          done();
+        });
       });
+      // The upstream died with an error (a reset, a timeout): name it here,
+      // before any pipeline teardown can make it look like a page close.
       tcp.once('error', (e) => {
-        cfg.log({ evt: 'tcp-error', detail: String(e?.code ?? e?.message ?? e).slice(0, 60) });
-        done('tcp-error');
+        mark('upstream', { why: 'tcp-error', rec: { pipe: brief(e) } });
+        cfg.log({ evt: 'tcp-error', detail: brief(e) });
+        done();
       });
-      ws.once('error', () => done('ws-error'));
-      ws.once('close', () => done('ws-closed'));
+      // A clean FIN from the upstream (the server, or something on its path,
+      // closed the TCP connection): the same naming, no error to report.
+      tcp.once('end', () => {
+        mark('upstream', { why: 'tcp-closed' });
+        done();
+      });
+      // The page leg errored first (a frame over maxPayload closes with
+      // 1009): the error detail rides the close record.
+      ws.once('error', (e) => {
+        mark('page', { why: 'ws-error', rec: { wsErr: brief(e) } });
+        done();
+      });
+      ws.once('close', (code, reason) => {
+        // A 1006 (or 1005) means the socket dropped with no close frame:
+        // the browser killed it, caddy dropped it, or the network broke
+        // between the page and here. Anything else is a close something on
+        // the page asked for, with the code and reason it gave.
+        const clean = code !== 1005 && code !== 1006;
+        mark('page', {
+          why: 'ws-closed',
+          rec: {
+            wsCode: code,
+            wsReason: Buffer.isBuffer(reason) ? reason.toString('utf8').slice(0, 120) : String(reason ?? '').slice(0, 120),
+            wsClean: clean,
+          },
+        });
+        done();
+      });
       tcp.connect({ host: dial, port: target.port });
     });
   });

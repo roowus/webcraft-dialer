@@ -121,6 +121,68 @@ test('main path: bytes pass verbatim both ways through the dial', async () => {
   assert.equal(close.up, 5);
 });
 
+test('the close record carries the page leg close code, reason and idle gap', async () => {
+  const { server, events } = makeDialer({ allowPrivateForTest: true });
+  const port = await listen(server);
+  const echo = net.createServer((s) => s.pipe(s));
+  const eport = await listen(echo);
+  const ws = await wsConnect(`ws://127.0.0.1:${port}/tcp/127.0.0.1%3A${eport}`, 'https://webcraft.roow.us');
+  ws.close(1001, 'going away to test');
+  await once(ws, 'close');
+  echo.close();
+  server.close();
+  const close = events.find((e) => e.evt === 'close');
+  assert.equal(close.why, 'ws-closed');
+  assert.equal(close.wsCode, 1001);
+  assert.equal(close.wsReason, 'going away to test');
+  assert.equal(close.wsClean, true);
+  assert.equal(typeof close.idleAgoMs, 'number');
+  assert.ok(close.ms >= 0);
+});
+
+test('an abrupt upstream death names the upstream, not the page leg', async () => {
+  const { server, events } = makeDialer({ allowPrivateForTest: true });
+  const port = await listen(server);
+  let peer;
+  const echo = net.createServer((s) => {
+    peer = s;
+    s.on('data', () => {}); // hold the socket, no echo
+  });
+  const eport = await listen(echo);
+  const ws = await wsConnect(`ws://127.0.0.1:${port}/tcp/127.0.0.1%3A${eport}`, 'https://webcraft.roow.us');
+  ws.send(Buffer.from('hello')); // opens the dial
+  while (!peer) await new Promise((r) => setTimeout(r, 10));
+  peer.destroy(); // the upstream dies with no close of its own choosing
+  await once(ws, 'close');
+  echo.close();
+  server.close();
+  const close = events.find((e) => e.evt === 'close');
+  assert.notEqual(close.why, 'ws-closed');
+  assert.ok(['tcp-closed', 'pipe-error', 'tcp-error'].includes(close.why), `why was ${close.why}`);
+  // And the page leg learns the dialer closed it on the upstream's behalf.
+  assert.equal(close.wsCode ?? 0, 0); // no page close frame arrived first
+});
+
+test('the upstream dial is kept alive (SO_KEEPALIVE, 15 s)', async () => {
+  const calls = [];
+  const orig = net.Socket.prototype.setKeepAlive;
+  net.Socket.prototype.setKeepAlive = function (...args) { calls.push(args); return orig.apply(this, args); };
+  try {
+    const { server } = makeDialer({ allowPrivateForTest: true });
+    const port = await listen(server);
+    const echo = net.createServer((s) => s.pipe(s));
+    const eport = await listen(echo);
+    const ws = await wsConnect(`ws://127.0.0.1:${port}/tcp/127.0.0.1%3A${eport}`, 'https://webcraft.roow.us');
+    ws.close();
+    await once(ws, 'close');
+    echo.close();
+    server.close();
+  } finally {
+    net.Socket.prototype.setKeepAlive = orig;
+  }
+  assert.deepEqual(calls.find((c) => c[0] === true), [true, 15000]);
+});
+
 test('failure case: a private target is refused by the guard (no dial)', async () => {
   const { server } = makeDialer();
   const port = await listen(server);
