@@ -423,7 +423,10 @@ export function createDialer(opts) {
         // A caller with no first end yet (a pipeline completing before the
         // socket events run) waits the grace: the ws close event, which
         // names the code, is on its way.
-        if (!first) return void setTimeout(() => { mark('page', { why: 'ws-closed' }); done(); }, CLOSE_EVIDENCE_GRACE_MS);
+        if (!first) return void setTimeout(() => {
+          mark('page', pageFrame ? { why: 'ws-closed', rec: pageFrame } : { why: 'ws-closed' });
+          done();
+        }, CLOSE_EVIDENCE_GRACE_MS);
         finished = true;
         clearTimeout(connectTimer);
         clearInterval(idle);
@@ -482,10 +485,29 @@ export function createDialer(opts) {
       });
       // A clean FIN from the upstream (the server, or something on its path,
       // closed the TCP connection): the same naming, no error to report.
+      // But a FIN after the page's close frame landed means the page closed
+      // first and the upstream's end (ours, or the server's) followed it;
+      // the frame is the earlier word.
       tcp.once('end', () => {
-        mark('upstream', { why: 'tcp-closed' });
+        if (pageFrame) mark('page', { why: 'ws-closed', rec: pageFrame });
+        else mark('upstream', { why: 'tcp-closed' });
         done();
       });
+      // The page's close frame, the moment it arrives off the wire. The ws
+      // close EVENT waits for the close handshake to finish, and a reverse
+      // proxy between here and the page can stretch that past an upstream
+      // event; the frame itself is the page's own word that it meant to
+      // close, and it is evidence the moment it lands.
+      let pageFrame = null;
+      try {
+        ws._receiver?.on('conclude', (code, reason) => {
+          pageFrame = {
+            wsCode: code,
+            wsReason: Buffer.isBuffer(reason) ? reason.toString('utf8').slice(0, 120) : '',
+            wsClean: code !== 1005 && code !== 1006,
+          };
+        });
+      } catch {}
       // The page leg errored first (a frame over maxPayload closes with
       // 1009): the error detail rides the close record.
       ws.once('error', (e) => {
@@ -500,7 +522,7 @@ export function createDialer(opts) {
         const clean = code !== 1005 && code !== 1006;
         mark('page', {
           why: 'ws-closed',
-          rec: {
+          rec: pageFrame ?? {
             wsCode: code,
             wsReason: Buffer.isBuffer(reason) ? reason.toString('utf8').slice(0, 120) : String(reason ?? '').slice(0, 120),
             wsClean: clean,
