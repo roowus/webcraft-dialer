@@ -416,6 +416,10 @@ export function createDialer(opts) {
       const mark = (side, detail) => { if (!first) first = { side, detail }; };
       const done = () => {
         if (finished) return;
+        // A caller with no first end yet (a pipeline completing before the
+        // socket events run) waits a tick: the ws close event, which names
+        // the code, is in the same turn.
+        if (!first) return void setTimeout(() => { mark('page', { why: 'ws-closed' }); done(); }, 50);
         finished = true;
         clearTimeout(connectTimer);
         clearInterval(idle);
@@ -456,17 +460,16 @@ export function createDialer(opts) {
         clearTimeout(connectTimer);
         wsStream.on('data', (c) => { bytesUp += c.length; lastActive = Date.now(); });
         tcp.on('data', (c) => { bytesDown += c.length; lastActive = Date.now(); });
-        // The pipelines' errors only add detail to a side `mark` already
-        // named (the socket events below fire first); none may rename the
-        // first side.
-        pipeline(wsStream, tcp, (e) => {
-          if (e) mark('upstream', { why: 'upstream-error', rec: { pipe: brief(e) } });
-          else mark('page', { why: 'ws-closed' });
-          done();
-        });
+        // A pipeline's completion is not evidence of which side died: when
+        // one stream dies, node tears the other down with the same error,
+        // so a pipeline error can point either way. The raw socket events
+        // (tcp end/error, ws close/error) are the naming evidence; a
+        // pipeline callback only closes the books, and `done` defers when
+        // nothing named a side yet. A clean EOF on the upstream pipeline is
+        // the one pipeline fact that names a side (tcp ended, no error).
+        pipeline(wsStream, tcp, () => done());
         pipeline(tcp, wsStream, (e) => {
-          if (e) mark('upstream', { why: 'upstream-error', rec: { pipe: brief(e) } });
-          else mark('upstream', { why: 'tcp-closed' });
+          if (!e) mark('upstream', { why: 'tcp-closed' });
           done();
         });
       });
